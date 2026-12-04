@@ -1,3 +1,4 @@
+
 name: Prime Motion APK Build
 
 on:
@@ -5,52 +6,107 @@ on:
   push:
     branches:
       - main
+      - master
 
 permissions:
   contents: read
 
 jobs:
   build:
+    name: Build Prime Motion APK
     runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout Source
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Gradle 8.9
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Packages
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
+      - name: Verify Project Structure
+        run: |
+          echo "Checking Prime Motion project..."
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
+          test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.jar
+          test -f app/src/main/java/com/example/MainActivity.kt
+          echo "Project structure verified."
+
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
 
-      - name: Extract Prime Motion 0.4
-        run: |
-          unzip -q PrimeMotion_0_4_Timeline_Preview.zip -d extracted
+      - name: Make Gradle Executable
+        run: chmod +x gradlew
 
-      - name: Configure Gradle
+      - name: Generate Debug Keystore
         run: |
-          cd extracted/PrimeMotion
-          echo "android.useAndroidX=true" >> gradle.properties
-          echo "org.gradle.parallel=false" >> gradle.properties
-          echo "org.gradle.workers.max=1" >> gradle.properties
-          echo "org.gradle.daemon=false" >> gradle.properties
+          keytool -genkeypair -v \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Show Gradle Environment
+        run: ./gradlew --version
+
+      - name: Clean Project
+        run: ./gradlew clean --no-daemon
 
       - name: Build Prime Motion APK
         run: |
-          cd extracted/PrimeMotion
-          gradle --no-daemon \
-            --max-workers=1 \
-            -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=1g -XX:+UseG1GC" \
-            :app:assembleDebug --stacktrace
+          ./gradlew \
+            :app:assembleDebug \
+            --no-daemon \
+            --stacktrace
+
+      - name: Verify APK
+        run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "APK not found!"
+            exit 1
+          fi
+
+          echo "APK successfully generated."
+          ls -lh "$APK"
+
+          mkdir -p release
+          cp "$APK" release/Prime-Motion-debug.apk
 
       - name: Upload Prime Motion APK
         uses: actions/upload-artifact@v4
         with:
-          name: Prime-Motion-0.4-APK
-          path: extracted/PrimeMotion/app/build/outputs/apk/debug/app-debug.apk
+          name: Prime-Motion-APK
+          path: release/Prime-Motion-debug.apk
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Build Failure Diagnostics
+        if: failure()
+        run: |
+          echo "Prime Motion build failed."
+          echo "Check the failed Gradle task above."
+          echo "Gradle version:"
+          ./gradlew --version || true
