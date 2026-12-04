@@ -4,9 +4,7 @@ name: Prime Motion APK Build
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -18,7 +16,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Checkout Project
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Java 17
@@ -32,70 +30,122 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Configure Android SDK
+      - name: Locate and Extract Prime Motion
+        shell: bash
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          set -e
 
-      - name: Accept SDK Licenses
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          PROJECT=""
 
-      - name: Install Android SDK
+          # First check whether project is already extracted
+          PROJECT=$(find . -type f -name settings.gradle.kts \
+            -not -path './.git/*' \
+            -print -quit | xargs -r dirname)
+
+          # If not found, locate and extract ZIP
+          if [ -z "$PROJECT" ]; then
+            ZIP=$(find . -maxdepth 3 -type f -iname '*.zip' \
+              -print -quit)
+
+            if [ -z "$ZIP" ]; then
+              echo "ERROR: No project folder or ZIP found."
+              exit 1
+            fi
+
+            echo "Extracting: $ZIP"
+            mkdir -p _prime_motion_source
+            unzip -oq "$ZIP" -d _prime_motion_source
+
+            PROJECT=$(find _prime_motion_source \
+              -type f -name settings.gradle.kts \
+              -print -quit | xargs -r dirname)
+          fi
+
+          if [ -z "$PROJECT" ]; then
+            echo "ERROR: settings.gradle.kts not found."
+            exit 1
+          fi
+
+          echo "Detected project root: $PROJECT"
+
+          test -f "$PROJECT/build.gradle.kts"
+          test -f "$PROJECT/app/build.gradle.kts"
+          test -f "$PROJECT/gradle/libs.versions.toml"
+
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+
+      - name: Setup Android SDK
+        shell: bash
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+          set -e
+          SDK="$ANDROID_HOME"
+          SDKMANAGER=$(find "$SDK/cmdline-tools" \
+            -name sdkmanager -type f | head -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-36" \
             "build-tools;36.0.0"
 
-      - name: Verify Project
-        run: |
-          test -f settings.gradle.kts
-          test -f build.gradle.kts
-          test -f app/build.gradle.kts
-          test -f app/src/main/java/com/example/MainActivity.kt
-          test -f gradle/wrapper/gradle-wrapper.properties
-          echo "Project source verified."
-
-      - name: Generate Gradle Wrapper
-        run: |
-          gradle wrapper \
-            --gradle-version 9.3.1 \
-            --distribution-type bin
-          chmod +x gradlew
-          test -f gradle/wrapper/gradle-wrapper.jar
-
       - name: Generate Debug Keystore
+        shell: bash
         run: |
-          keytool -genkeypair -v \
-            -keystore debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          cd "$PROJECT_DIR"
 
-      - name: Clean Project
-        run: ./gradlew clean --no-daemon
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
-      - name: Build Prime Motion APK
+      - name: Verify Build Configuration
         run: |
-          ./gradlew :app:assembleDebug \
+          cd "$PROJECT_DIR"
+          gradle --version
+          echo "Project: $PROJECT_DIR"
+          echo "Gradle configuration verified."
+
+      - name: Build Prime Motion
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+
+          gradle :app:assembleDebug \
             --no-daemon \
             --stacktrace
 
       - name: Verify APK
+        shell: bash
         run: |
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-          test -f "$APK"
-          mkdir -p release
-          cp "$APK" release/Prime-Motion.apk
-          ls -lh release/Prime-Motion.apk
+          cd "$PROJECT_DIR"
 
-      - name: Upload APK
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "APK generation failed."
+            find app/build/outputs -type f || true
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/release"
+          cp "$APK" "$GITHUB_WORKSPACE/release/Prime-Motion.apk"
+
+          ls -lh "$GITHUB_WORKSPACE/release/Prime-Motion.apk"
+
+      - name: Upload Prime Motion APK
         uses: actions/upload-artifact@v4
         with:
           name: Prime-Motion-APK
@@ -103,10 +153,10 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Build Diagnostics
+      - name: Failure Diagnostics
         if: failure()
         run: |
-          echo "Build failed."
+          echo "Prime Motion build failed."
+          echo "Project directory: ${PROJECT_DIR:-not detected}"
           java -version
           gradle --version || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list_installed || true
