@@ -13,49 +13,59 @@ permissions:
 
 jobs:
   build:
-    name: Build Prime Motion APK
+    name: Prime Motion APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
+    env:
+      GRADLE_OPTS: -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8"
+
     steps:
-      - name: Checkout Source
+      - name: Checkout Project
         uses: actions/checkout@v4
 
-      - name: Setup JDK 17
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK Packages
+      - name: Configure Android SDK
         run: |
-          yes | sdkmanager --licenses
-          sdkmanager \
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+
+      - name: Verify SDK Manager
+        run: |
+          echo "SDK: $ANDROID_HOME"
+          which sdkmanager
+          sdkmanager --version
+
+      - name: Accept SDK Licenses
+        run: |
+          yes | sdkmanager --licenses || true
+
+      - name: Install Required SDK Packages
+        run: |
+          sdkmanager --install \
             "platform-tools" \
             "platforms;android-36" \
             "build-tools;36.0.0"
 
       - name: Verify Project Structure
         run: |
-          echo "Checking Prime Motion project..."
           test -f settings.gradle.kts
           test -f build.gradle.kts
           test -f app/build.gradle.kts
           test -f gradlew
           test -f gradle/wrapper/gradle-wrapper.jar
           test -f app/src/main/java/com/example/MainActivity.kt
-          echo "Project structure verified."
+          echo "Prime Motion project verified."
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Make Gradle Executable
-        run: chmod +x gradlew
-
-      - name: Generate Debug Keystore
+      - name: Create Debug Keystore
         run: |
           keytool -genkeypair -v \
             -keystore debug.keystore \
@@ -67,46 +77,39 @@ jobs:
             -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
-      - name: Show Gradle Environment
-        run: ./gradlew --version
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
-      - name: Clean Project
-        run: ./gradlew clean --no-daemon
-
-      - name: Build Prime Motion APK
+      - name: Build Debug APK
         run: |
-          ./gradlew \
-            :app:assembleDebug \
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug \
             --no-daemon \
             --stacktrace
 
       - name: Verify APK
         run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
-
-          if [ ! -f "$APK" ]; then
-            echo "APK not found!"
-            exit 1
-          fi
-
-          echo "APK successfully generated."
-          ls -lh "$APK"
-
+          test -f "$APK"
           mkdir -p release
-          cp "$APK" release/Prime-Motion-debug.apk
+          cp "$APK" release/Prime-Motion.apk
+          ls -lh release/Prime-Motion.apk
 
-      - name: Upload Prime Motion APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Prime-Motion-APK
-          path: release/Prime-Motion-debug.apk
+          path: release/Prime-Motion.apk
           if-no-files-found: error
           retention-days: 30
 
-      - name: Build Failure Diagnostics
+      - name: Failure Diagnostics
         if: failure()
         run: |
-          echo "Prime Motion build failed."
-          echo "Check the failed Gradle task above."
-          echo "Gradle version:"
-          ./gradlew --version || true
+          echo "Build failed. Review the first failed Gradle task."
+          echo "Java version:"
+          java -version
+          echo "Android SDK:"
+          echo "$ANDROID_HOME"
+          echo "Installed SDK packages:"
+          sdkmanager --list_installed || true
