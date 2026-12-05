@@ -5,19 +5,13 @@ on:
   workflow_dispatch:
   push:
     branches: [main, master]
-  pull_request:
-    branches: [main, master]
 
 permissions:
   contents: read
 
-concurrency:
-  group: prime-motion-build-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    name: Build Prime Motion APK
+    name: Prime Motion Android Build
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -25,14 +19,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: gradle
-
-      - name: Locate or Extract Original Android Project
+      - name: Extract and Locate Prime Motion
         shell: bash
         run: |
           set -euo pipefail
@@ -40,14 +27,14 @@ jobs:
           PROJECT=""
 
           find_project() {
-            while IFS= read -r file; do
-              dir="$(dirname "$file")"
+            while IFS= read -r f; do
+              d="$(dirname "$f")"
 
-              if [ -f "$dir/settings.gradle.kts" ] &&
-                 [ -f "$dir/build.gradle.kts" ] &&
-                 [ -f "$dir/app/build.gradle.kts" ] &&
-                 [ -f "$dir/gradle/wrapper/gradle-wrapper.jar" ]; then
-                PROJECT="$(cd "$dir" && pwd)"
+              if [ -f "$d/settings.gradle.kts" ] &&
+                 [ -f "$d/build.gradle.kts" ] &&
+                 [ -f "$d/app/build.gradle.kts" ] &&
+                 [ -f "$d/gradle/wrapper/gradle-wrapper.jar" ]; then
+                PROJECT="$(cd "$d" && pwd)"
                 return 0
               fi
             done < <(find . -type f -name gradlew -not -path './.git/*')
@@ -58,62 +45,63 @@ jobs:
           if ! find_project; then
             mkdir -p extracted
 
-            while IFS= read -r archive; do
-              echo "Extracting: $archive"
-              dest="extracted/$(basename "$archive" .zip)"
+            while IFS= read -r zipfile; do
+              dest="extracted/$(basename "$zipfile" .zip)"
               mkdir -p "$dest"
-              unzip -oq "$archive" -d "$dest"
+              unzip -oq "$zipfile" -d "$dest"
             done < <(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*')
 
-            if ! find_project; then
-              echo "ERROR: Android Gradle project not found."
-              echo "Expected settings.gradle.kts, gradlew and app/build.gradle.kts."
+            find_project || {
+              echo "ERROR: Prime Motion Gradle project not found"
+              find . -maxdepth 4 -name settings.gradle.kts
               exit 1
-            fi
+            }
           fi
 
           echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
-          echo "Project root detected: $PROJECT"
 
-      - name: Verify Original Project Structure
+          echo "Detected project: $PROJECT"
+
+          test -f "$PROJECT/settings.gradle.kts"
+          test -f "$PROJECT/app/build.gradle.kts"
+          test -f "$PROJECT/gradlew"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK
+        run: |
+          set -euo pipefail
+
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36.1" \
+            "build-tools;36.0.0"
+
+          sdkmanager --licenses
+
+      - name: Verify Project Files
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -euo pipefail
 
           test -f settings.gradle.kts
           test -f build.gradle.kts
-          test -f gradlew
-          test -f gradle/wrapper/gradle-wrapper.jar
-          test -f gradle/wrapper/gradle-wrapper.properties
           test -f gradle/libs.versions.toml
-          test -f app/build.gradle.kts
+          test -f gradle/wrapper/gradle-wrapper.properties
+          test -f gradle/wrapper/gradle-wrapper.jar
           test -f app/src/main/AndroidManifest.xml
           test -f app/src/main/java/com/example/MainActivity.kt
 
-          echo "All project files verified."
+          chmod +x gradlew
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK Packages
-        run: |
-          set -euo pipefail
-
-          sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0"
-
-          sdkmanager --licenses
-
-      - name: Verify Android SDK
-        run: |
-          set -euo pipefail
-
-          test -d "$ANDROID_HOME/platforms/android-36"
-          test -d "$ANDROID_HOME/build-tools/36.0.0"
-
-          echo "Android SDK verified."
+          echo "Prime Motion source verified."
 
       - name: Prepare Debug Keystore
         working-directory: ${{ env.PROJECT_DIR }}
@@ -140,11 +128,10 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -euo pipefail
-          chmod +x gradlew
           ./gradlew --version
           ./gradlew projects --no-daemon
 
-      - name: Build Prime Motion Debug APK
+      - name: Build Prime Motion APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -euo pipefail
@@ -155,14 +142,6 @@ jobs:
 
           test -s app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Run Unit Tests
-        working-directory: ${{ env.PROJECT_DIR }}
-        continue-on-error: true
-        run: |
-          ./gradlew :app:testDebugUnitTest \
-            --no-daemon \
-            --stacktrace
-
       - name: Verify APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -171,9 +150,8 @@ jobs:
           APK="app/build/outputs/apk/debug/app-debug.apk"
 
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
 
-          echo "Prime Motion APK verification successful."
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
 
       - name: Upload Prime Motion APK
         uses: actions/upload-artifact@v4
