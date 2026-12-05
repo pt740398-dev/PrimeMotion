@@ -1,162 +1,168 @@
-
-name: Prime Motion APK Build
+name: Build Prime Motion APK
 
 on:
   workflow_dispatch:
   push:
     branches: [main, master]
+  pull_request:
+    branches: [main, master]
 
 permissions:
   contents: read
 
+concurrency:
+  group: prime-motion-android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Prime Motion APK
+    name: Build, test and verify APKs
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Verify Gradle project root
+        shell: bash
+        run: |
+          set -e
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
+          test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.properties
+          grep -q 'gradle-9.3.1-bin.zip' gradle/wrapper/gradle-wrapper.properties
+          echo "Prime Motion Gradle root verified."
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
+          cache: gradle
 
-      - name: Setup Gradle 9.3.1
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '9.3.1'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Locate and Extract Prime Motion
+      - name: Install required Android SDK packages
         shell: bash
         run: |
-          set -e
-
-          PROJECT=""
-
-          # First check whether project is already extracted
-          PROJECT=$(find . -type f -name settings.gradle.kts \
-            -not -path './.git/*' \
-            -print -quit | xargs -r dirname)
-
-          # If not found, locate and extract ZIP
-          if [ -z "$PROJECT" ]; then
-            ZIP=$(find . -maxdepth 3 -type f -iname '*.zip' \
-              -print -quit)
-
-            if [ -z "$ZIP" ]; then
-              echo "ERROR: No project folder or ZIP found."
-              exit 1
-            fi
-
-            echo "Extracting: $ZIP"
-            mkdir -p _prime_motion_source
-            unzip -oq "$ZIP" -d _prime_motion_source
-
-            PROJECT=$(find _prime_motion_source \
-              -type f -name settings.gradle.kts \
-              -print -quit | xargs -r dirname)
-          fi
-
-          if [ -z "$PROJECT" ]; then
-            echo "ERROR: settings.gradle.kts not found."
-            exit 1
-          fi
-
-          echo "Detected project root: $PROJECT"
-
-          test -f "$PROJECT/build.gradle.kts"
-          test -f "$PROJECT/app/build.gradle.kts"
-          test -f "$PROJECT/gradle/libs.versions.toml"
-
-          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
-
-      - name: Setup Android SDK
-        shell: bash
-        run: |
-          set -e
-          SDK="$ANDROID_HOME"
-          SDKMANAGER=$(find "$SDK/cmdline-tools" \
-            -name sdkmanager -type f | head -n 1)
-
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found"
-            exit 1
-          fi
-
-          yes | "$SDKMANAGER" --licenses || true
-
-          "$SDKMANAGER" --install \
+          set +o pipefail
+          yes | sdkmanager --licenses
+          set -o pipefail
+          sdkmanager \
             "platform-tools" \
             "platforms;android-36" \
+            "platforms;android-36.1" \
             "build-tools;36.0.0"
 
-      - name: Generate Debug Keystore
+      - name: Verify Android SDK installation
         shell: bash
         run: |
-          cd "$PROJECT_DIR"
+          set -e
+          test -d "$ANDROID_HOME/platforms/android-36"
+          test -d "$ANDROID_HOME/platforms/android-36.1"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/zipalign"
+          java -version
+          sdkmanager --list_installed | grep -E 'platforms;android-36|build-tools;36.0.0|platform-tools'
 
+      - name: Prepare debug and release signing keys
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          # Debug APK is always signed so it can be installed directly.
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storepass android \
               -alias androiddebugkey \
               -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Verify Build Configuration
-        run: |
-          cd "$PROJECT_DIR"
-          gradle --version
-          echo "Project: $PROJECT_DIR"
-          echo "Gradle configuration verified."
-
-      - name: Build Prime Motion
-        shell: bash
-        run: |
-          cd "$PROJECT_DIR"
-
-          gradle :app:assembleDebug \
-            --no-daemon \
-            --stacktrace
-
-      - name: Verify APK
-        shell: bash
-        run: |
-          cd "$PROJECT_DIR"
-
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-
-          if [ ! -f "$APK" ]; then
-            echo "APK generation failed."
-            find app/build/outputs -type f || true
+          # Use the user's persistent upload key when all secrets exist.
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/my-upload-key.jks"
+            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Using configured release signing key."
+          elif [ -z "$KEYSTORE_BASE64" ] && [ -z "$STORE_PASSWORD" ] && [ -z "$KEY_PASSWORD" ]; then
+            # Fallback key makes this CI release APK installable, but it is not
+            # suitable for publishing updates because it is regenerated per run.
+            keytool -genkeypair -v \
+              -keystore "$GITHUB_WORKSPACE/my-upload-key.jks" \
+              -storepass prime-motion-ci \
+              -alias upload \
+              -keypass prime-motion-ci \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Prime Motion CI,O=Prime Motion,C=IN"
+            echo "Generated temporary CI release key. Configure GitHub secrets for persistent signing."
+            echo "STORE_PASSWORD=prime-motion-ci" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=prime-motion-ci" >> "$GITHUB_ENV"
+          else
+            echo "ERROR: Configure all three secrets or leave all three empty: KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD." >&2
             exit 1
           fi
 
-          mkdir -p "$GITHUB_WORKSPACE/release"
-          cp "$APK" "$GITHUB_WORKSPACE/release/Prime-Motion.apk"
+          echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/my-upload-key.jks" >> "$GITHUB_ENV"
 
-          ls -lh "$GITHUB_WORKSPACE/release/Prime-Motion.apk"
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
 
-      - name: Upload Prime Motion APK
+      - name: Run unit tests and build Debug + Release APKs
+        shell: bash
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+        run: |
+          set -euo pipefail
+          # Fallback signing passwords are added to GITHUB_ENV by the key step.
+          ./gradlew --no-daemon --no-configuration-cache --stacktrace \
+            :app:testDebugUnitTest \
+            :app:assembleDebug \
+            :app:assembleRelease
+
+      - name: Verify APK signatures, alignment and package metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+
+          for APK in "$DEBUG_APK" "$RELEASE_APK"; do
+            test -s "$APK"
+            "$BUILD_TOOLS/zipalign" -c -p 4 "$APK"
+            "$BUILD_TOOLS/apksigner" verify --verbose "$APK"
+            "$BUILD_TOOLS/aapt" dump badging "$APK" | sed -n '1,3p'
+            sha256sum "$APK"
+          done
+
+      - name: Upload installable Prime Motion APKs
         uses: actions/upload-artifact@v4
         with:
-          name: Prime-Motion-APK
-          path: release/Prime-Motion.apk
+          name: Prime-Motion-APKs
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 14
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/release/app-release.apk
 
-      - name: Failure Diagnostics
+      - name: Upload test reports if tests fail
         if: failure()
-        run: |
-          echo "Prime Motion build failed."
-          echo "Project directory: ${PROJECT_DIR:-not detected}"
-          java -version
-          gradle --version || true
+        uses: actions/upload-artifact@v4
+        with:
+          name: Prime-Motion-test-reports
+          if-no-files-found: ignore
+          path: app/build/reports/tests/
