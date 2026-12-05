@@ -9,9 +9,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: prime-motion-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Prime Motion Android Build
+    name: Prime Motion APK Build
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -19,7 +23,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Extract and Locate Prime Motion
+      - name: Locate and Extract Prime Motion
         shell: bash
         run: |
           set -euo pipefail
@@ -33,38 +37,39 @@ jobs:
               if [ -f "$d/settings.gradle.kts" ] &&
                  [ -f "$d/build.gradle.kts" ] &&
                  [ -f "$d/app/build.gradle.kts" ] &&
+                 [ -f "$d/gradlew" ] &&
                  [ -f "$d/gradle/wrapper/gradle-wrapper.jar" ]; then
                 PROJECT="$(cd "$d" && pwd)"
                 return 0
               fi
-            done < <(find . -type f -name gradlew -not -path './.git/*')
-
+            done < <(
+              find . -type f -name gradlew \
+                -not -path './.git/*'
+            )
             return 1
           }
 
           if ! find_project; then
             mkdir -p extracted
 
-            while IFS= read -r zipfile; do
-              dest="extracted/$(basename "$zipfile" .zip)"
+            while IFS= read -r archive; do
+              dest="extracted/$(basename "$archive" .zip)"
               mkdir -p "$dest"
-              unzip -oq "$zipfile" -d "$dest"
-            done < <(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*')
+              unzip -oq "$archive" -d "$dest"
+            done < <(
+              find . -maxdepth 5 -type f -iname '*.zip' \
+                -not -path './.git/*'
+            )
 
             find_project || {
-              echo "ERROR: Prime Motion Gradle project not found"
-              find . -maxdepth 4 -name settings.gradle.kts
+              echo "ERROR: Prime Motion project not found."
+              find . -name settings.gradle.kts
               exit 1
             }
           fi
 
           echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
-
           echo "Detected project: $PROJECT"
-
-          test -f "$PROJECT/settings.gradle.kts"
-          test -f "$PROJECT/app/build.gradle.kts"
-          test -f "$PROJECT/gradlew"
 
       - name: Setup Java 21
         uses: actions/setup-java@v5
@@ -72,21 +77,42 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK
+      - name: Configure Android SDK
+        shell: bash
         run: |
           set -euo pipefail
 
-          sdkmanager --install \
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
+            -type f -name sdkmanager | sort -V | tail -n 1)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found."
+            exit 1
+          fi
+
+          echo "Using SDK Manager: $SDKMANAGER"
+
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses
+          set -o pipefail
+
+          "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-36.1" \
             "build-tools;36.0.0"
 
-          sdkmanager --licenses
+          test -d "$ANDROID_HOME/platforms/android-36.1"
+          test -d "$ANDROID_HOME/build-tools/36.0.0"
 
-      - name: Verify Project Files
+          echo "Android SDK successfully configured."
+
+      - name: Verify Prime Motion Source
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -euo pipefail
@@ -96,12 +122,16 @@ jobs:
           test -f gradle/libs.versions.toml
           test -f gradle/wrapper/gradle-wrapper.properties
           test -f gradle/wrapper/gradle-wrapper.jar
+          test -f app/build.gradle.kts
           test -f app/src/main/AndroidManifest.xml
           test -f app/src/main/java/com/example/MainActivity.kt
 
+          grep -q '9.3.1' gradle/wrapper/gradle-wrapper.properties
+          grep -q 'agp = "9.1.1"' gradle/libs.versions.toml
+
           chmod +x gradlew
 
-          echo "Prime Motion source verified."
+          echo "Original Prime Motion source verified."
 
       - name: Prepare Debug Keystore
         working-directory: ${{ env.PROJECT_DIR }}
@@ -128,10 +158,11 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -euo pipefail
+
           ./gradlew --version
           ./gradlew projects --no-daemon
 
-      - name: Build Prime Motion APK
+      - name: Build Prime Motion Debug APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -euo pipefail
@@ -152,6 +183,8 @@ jobs:
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK"
 
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
+
+          echo "Prime Motion APK verified successfully."
 
       - name: Upload Prime Motion APK
         uses: actions/upload-artifact@v4
