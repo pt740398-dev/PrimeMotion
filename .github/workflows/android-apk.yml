@@ -13,18 +13,20 @@ jobs:
     name: Build Prime Motion APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Find project or extract source ZIP
-        id: locate
         shell: bash
         run: |
           set -euo pipefail
           python3 <<'PY'
-          import os, zipfile, pathlib, shutil, sys
+          import os, zipfile, pathlib, sys
 
           def valid_root(p):
               p = pathlib.Path(p)
@@ -45,53 +47,50 @@ jobs:
                   try:
                       with zipfile.ZipFile(z) as archive:
                           names = set(archive.namelist())
-                          matches = [n for n in names if n.endswith("settings.gradle.kts")]
-                          for setting in matches:
+                          for setting in names:
+                              if not setting.endswith("settings.gradle.kts"):
+                                  continue
                               prefix = setting[:-len("settings.gradle.kts")]
                               required = [
-                                  setting,
-                                  prefix + "build.gradle.kts",
-                                  prefix + "app/build.gradle.kts",
-                                  prefix + "gradlew",
-                                  prefix + "gradle/wrapper/gradle-wrapper.properties",
+                                  setting, prefix + "build.gradle.kts",
+                                  prefix + "app/build.gradle.kts", prefix + "gradlew",
+                                  prefix + "gradle/wrapper/gradle-wrapper.properties"
                               ]
                               if all(x in names for x in required):
                                   archives.append((z, prefix))
                                   break
                   except (zipfile.BadZipFile, OSError):
-                      continue
+                      pass
 
-              if len(archives) == 1:
-                  archive_path, prefix = archives[0]
-                  destination = pathlib.Path("prime-motion-extracted").resolve()
-                  destination.mkdir(parents=True, exist_ok=True)
-                  with zipfile.ZipFile(archive_path) as archive:
-                      for info in archive.infolist():
-                          target = (destination / info.filename).resolve()
-                          if destination != target and destination not in target.parents:
-                              raise SystemExit(f"Unsafe ZIP entry rejected: {info.filename}")
-                      archive.extractall(destination)
-                  candidate = destination / prefix
-                  if not valid_root(candidate):
-                      raise SystemExit("ZIP extracted, but the Gradle root is still incomplete.")
-                  roots = [candidate.resolve()]
-                  print(f"Extracted source archive: {archive_path}")
-              elif len(archives) > 1:
-                  raise SystemExit("More than one ZIP contains a Prime Motion Gradle project. Keep only the intended source ZIP in the repository root.")
-              else:
-                  print("No Gradle project or source ZIP containing the Gradle project was found.")
-                  print("Repository root contents:")
-                  for p in sorted(pathlib.Path(".").iterdir()):
-                      print(" -", p.name)
-                  print("Add the complete Prime Motion source ZIP to the repository root, or commit the extracted project files.")
-                  sys.exit(1)
+              if len(archives) != 1:
+                  raise SystemExit(
+                      "Could not identify exactly one Prime Motion source ZIP. "
+                      "Commit the extracted project, or put exactly one complete source ZIP "
+                      "in the repository root."
+                  )
+
+              archive_path, prefix = archives[0]
+              destination = pathlib.Path("prime-motion-extracted").resolve()
+              destination.mkdir(parents=True, exist_ok=True)
+              with zipfile.ZipFile(archive_path) as archive:
+                  for info in archive.infolist():
+                      target = (destination / info.filename).resolve()
+                      if target != destination and destination not in target.parents:
+                          raise SystemExit(f"Unsafe ZIP entry rejected: {info.filename}")
+                  archive.extractall(destination)
+              candidate = destination / prefix
+              if not valid_root(candidate):
+                  raise SystemExit("Source ZIP extracted, but its Gradle root is incomplete.")
+              roots = [candidate.resolve()]
+              print(f"Extracted source archive: {archive_path}")
 
           if len(roots) != 1:
-              raise SystemExit(f"Expected exactly one Prime Motion Gradle root; found {len(roots)}: {roots}")
+              raise SystemExit(f"Expected exactly one Gradle root; found: {roots}")
+
           project = roots[0]
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write(f"PROJECT_DIR={project}\n")
-          print("Prime Motion Gradle root:", project)
+          print(f"Prime Motion Gradle root: {project}")
           with open(project / "gradle/wrapper/gradle-wrapper.properties") as f:
               for line in f:
                   if line.startswith("distributionUrl="):
@@ -105,15 +104,33 @@ jobs:
           java-version: '21'
           cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # Do not use android-actions/setup-android here. That action attempts
+      # to install the obsolete SDK package named "tools", which now fails.
+      - name: Locate Android SDK command-line tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort | tail -n 1)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "::error::sdkmanager was not found under $ANDROID_HOME/cmdline-tools"
+            find "$ANDROID_HOME" -maxdepth 4 -type f -name sdkmanager -print || true
+            exit 1
+          fi
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "Using $SDKMANAGER"
+          "$SDKMANAGER" --version
 
       - name: Install required Android SDK packages
+        shell: bash
         run: |
-          sdkmanager --install "platform-tools" "platforms;android-36-ext1" "build-tools;36.0.0"
-          yes | sdkmanager --licenses >/dev/null || true
+          set -euo pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-36-ext1" \
+            "build-tools;36.0.0"
 
-      - name: Prepare Gradle and project debug signing key
+      - name: Prepare Gradle wrapper and debug keystore
         shell: bash
         run: |
           set -euo pipefail
@@ -129,24 +146,29 @@ jobs:
           fi
 
       - name: Verify Gradle wrapper
+        shell: bash
         run: |
           cd "$PROJECT_DIR"
           ./gradlew --version
 
       - name: Build Debug APK
+        shell: bash
         run: |
           cd "$PROJECT_DIR"
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
       - name: Verify APK
+        shell: bash
         run: |
           set -euo pipefail
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK"
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          test -x "$APKSIGNER"
+          "$APKSIGNER" verify --verbose "$APK"
           echo "Verified APK: $APK"
 
-      - name: Upload Prime Motion APK
+      - name: Upload Prime Motion Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: PrimeMotion-debug-apk
